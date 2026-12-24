@@ -190,6 +190,15 @@ def make_odt(path, content=None, styles=None):
     return path
 
 
+def styles_with(part, inner):
+    """STYLES plus a master page whose `part` (header, footer-left...) holds inner."""
+    master = ('<office:master-styles><style:master-page style:name="Standard">'
+              "<style:%s>%s</style:%s></style:master-page></office:master-styles>"
+              % (part, inner, part))
+    return STYLES.replace("</office:document-styles>",
+                          master + "</office:document-styles>")
+
+
 def write_map(path, values):
     """Write a pii-style `[Token] = Value` fixture map of fake values."""
     with open(path, "w", encoding="utf-8") as fh:

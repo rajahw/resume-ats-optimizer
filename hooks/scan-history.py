@@ -16,6 +16,7 @@ design, and a later rewrite of them is a separate decision.
 Exit status: 0 clean, 1 something found, 2 nothing to search for.
 """
 
+import html
 import importlib.util
 import io
 import os
@@ -52,7 +53,8 @@ def blob_text(data):
                               for n in z.namelist() if n.endswith(".xml"))
             # Both joins, as in pre-commit.py: a value split across spans
             # only reads whole once the tags are dropped without a space.
-            return re.sub(r"<[^>]+>", " ", xml) + "\n" + re.sub(r"<[^>]+>", "", xml)
+            return html.unescape(re.sub(r"<[^>]+>", " ", xml) + "\n"
+                                 + re.sub(r"<[^>]+>", "", xml))
         except (zipfile.BadZipFile, KeyError):
             pass
     if data[:5] == b"%PDF-":

@@ -53,6 +53,20 @@ class TestNormalize:
         assert '<style:tab-stop' in out
 
 
+    def test_the_space_between_two_formatted_words_survives(self):
+        content = helpers.CONTENT.replace(
+            '<text:span text:style-name="T1">[Company1]</text:span>',
+            "<text:span>Acme</text:span> <text:span>Corp</text:span>")
+        out = m.normalize_content(content, 7.5)
+        assert "Acme Corp\t" in m.strip_tags(out)
+
+    def test_a_heading_keeps_its_style(self):
+        content = helpers.CONTENT.replace(
+            "</office:text>", '<text:h text:style-name="H2">Acme<text:tab/>2020</text:h>'
+            "</office:text>")
+        assert '<text:h text:style-name="H2">Acme' in m.normalize_content(content, 7.5)
+
+
 class TestExtract:
     def test_finds_the_expected_units(self):
         units = {u["id"]: u for u in m.extract_units(helpers.CONTENT)}
@@ -68,7 +82,86 @@ class TestExtract:
         assert units["exp1.b2"]["text"] == "Reduced testing time by >90% across the suite."
 
 
+class TestNestedBullets:
+    """Sub-bullets were folded into their parent and lost when it was edited."""
+
+    NESTED = helpers.CONTENT.replace(
+        "Plain bullet carrying no inline markup.</text:p>",
+        "Outer bullet.</text:p><text:list><text:list-item><text:p>Inner bullet."
+        "</text:p></text:list-item></text:list>")
+
+    def apply(self, ws, edits):
+        ep = ws.path("e.json")
+        with open(ep, "w", encoding="utf-8") as fh:
+            json.dump(edits, fh)
+        return ws.run_cli("apply", ws.odt(content=self.NESTED), ep,
+                          "-o", ws.path("out.odt"))
+
+    def test_each_bullet_is_its_own_unit(self):
+        units = {u["id"]: u["text"] for u in m.extract_units(self.NESTED)
+                 if u["kind"] == "bullet"}
+        assert units["exp1.b1"] == "Outer bullet."
+        assert units["exp1.b2"] == "Inner bullet."
+        assert units["exp1.b3"].startswith("Reduced testing time"), \
+            "a bullet after the sub-list was lost"
+
+    def test_rewording_the_parent_keeps_the_sub_bullet(self, ws):
+        res = self.apply(ws, {"replace": {"exp1.b1": "Reworded."}})
+        assert res.returncode == 0, res.stderr
+        text = [u["text"] for u in m.extract_units(m.read_content(ws.path("out.odt")))
+                if u["kind"] == "bullet"]
+        assert text[:2] == ["Reworded.", "Inner bullet."]
+
+    def test_deleting_the_parent_is_refused(self, ws):
+        res = self.apply(ws, {"delete": ["exp1.b1"]})
+        assert res.returncode != 0
+        assert "sub-bullets" in res.stderr
+
+
+class TestHeadingStyles:
+    def test_word_heading_styles_are_sections(self):
+        """Word's Heading 1 converts to <text:h>, which nothing read."""
+        content = helpers.CONTENT
+        for h in ("EDUCATION", "EXPERIENCE", "SKILLS", "PROJECTS"):
+            content = content.replace(
+                '<text:p text:style-name="P3">%s</text:p>' % h,
+                '<text:h text:style-name="Heading_20_1" text:outline-level="1">%s</text:h>'
+                % h)
+        assert "<text:h " in content
+        assert m.section_headings(content) == m.section_headings(helpers.CONTENT)
+        assert (m.public_units(m.extract_units(content))
+                == m.public_units(m.extract_units(helpers.CONTENT)))
+
+
+class TestReorder:
+    def test_entries_that_share_a_name_all_survive(self):
+        def entry(name, bullet):
+            return ("<text:p>%s<text:tab/>2020 - 2021</text:p><text:list><text:list-item>"
+                    "<text:p>%s</text:p></text:list-item></text:list>" % (name, bullet))
+        content = ("<office:body><office:text><text:p>EXPERIENCE</text:p>"
+                   + entry("Acme", "First stint") + entry("Acme", "Second stint")
+                   + entry("Zed", "Third") + "</office:text></office:body>")
+        out = m._reorder_entries(content, "EXPERIENCE", ["Zed", "Acme", "Acme"])
+        assert [u["text"] for u in m.extract_units(out) if u["kind"] == "bullet"] \
+            == ["Third", "First stint", "Second stint"]
+
+
 class TestApply:
+    def test_header_mid_with_an_apostrophe_is_editable(self, ws):
+        """LibreOffice saves the apostrophe as an entity, which never matched."""
+        src = ws.odt(content=helpers.CONTENT.replace("| Python, SQL", "| Rock &apos;n&apos; Go"))
+        ep = ws.path("e.json")
+        with open(ep, "w", encoding="utf-8") as fh:
+            json.dump({"replace": {"proj1.head.mid": "| Go"}}, fh)
+        res = ws.run_cli("apply", src, ep, "-o", ws.path("out.odt"))
+        assert res.returncode == 0, res.stderr
+        assert "Sample Project | Go" in m.strip_tags(m.read_content(ws.path("out.odt")))
+
+    def test_an_entity_inside_a_tag_is_left_alone(self, ws):
+        content = helpers.CONTENT.replace('xlink:href="[ProjectRepo]"',
+                                          'xlink:href="a?b=&quot;c>&quot;"')
+        assert 'xlink:href="a?b=&quot;c>&quot;"' in m.read_content(ws.odt(content=content))
+
     def _apply(self, ws, edits, src=None):
         src = src or ws.odt()
         epath = ws.path("edits.json")
@@ -315,6 +408,17 @@ class TestPageGeometry:
         assert m.page_bottom_limit(src) > 756.0
 
 
+class TestPageUnits:
+    def test_a_page_in_centimeters_is_measured(self, ws):
+        """Only inches were read, so an A4 page was judged as US Letter."""
+        styles = helpers.STYLES
+        for inches, cm in (("8.5in", "21cm"), ("11in", "29.7cm"), ("0.5in", "2cm")):
+            styles = styles.replace(inches, cm)
+        src = ws.odt(styles=styles)
+        assert m.page_bottom_limit(src) == pytest.approx((29.7 - 2) / 2.54 * 72, abs=0.01)
+        assert m._page_text_width_in(src) == pytest.approx(17 / 2.54, abs=0.001)
+
+
 class TestWriteOdt:
     def test_mimetype_stays_first_and_stored(self, ws):
         src = ws.odt()
@@ -422,6 +526,16 @@ class TestMatch:
         terms = m.jd_terms("Requirements\n- Kubernetes\nBenefits\n- Dental coverage\n")
         assert "kubernetes" in terms
         assert "dental coverage" not in terms
+
+
+    @pytest.mark.parametrize("term, text, near", [
+        ("aws lambda", "award lambda", False),
+        ("css animations", "cooked animations", False),
+        ("rest apis", "built an api over rest", True),
+        ("unit tests", "testing each unit", True),
+    ])
+    def test_short_words_do_not_match_as_stems(self, term, text, near):
+        assert bool(m.classify({term: 3}, text)[1]) is near
 
 
 class TestMatchHeadings:
@@ -837,6 +951,32 @@ class TestBatch:
         assert res.returncode != 0
         assert m.application_folders(apps) == []
 
+    @pytest.mark.parametrize("error", [
+        "http.client.IncompleteRead(b'')", "ValueError('bad url')"])
+    def test_a_dropped_download_is_a_failed_fetch(self, ws, error):
+        """It crashed the run and left every posting in the inbox to be redone."""
+        inbox = ws.path("inbox.txt")
+        with open(inbox, "w", encoding="utf-8") as fh:
+            fh.write("A pasted posting\n=====\nhttps://jobs.example/1\n")
+        res = ws.run_stubbed(
+            "import http.client\n"
+            "def fake(*a, **k): raise %s\n"
+            "odt_text.urllib.request.urlopen = fake" % error,
+            "split", inbox, "--into", ws.path("apps"), "--date", "2026-01-01")
+        assert "FETCH FAILED" in res.stdout, res.stderr
+        with open(inbox, encoding="utf-8") as fh:
+            assert fh.read().strip() == "https://jobs.example/1"
+
+    def test_an_interrupted_split_keeps_only_what_is_left(self, ws):
+        inbox = ws.path("inbox.txt")
+        with open(inbox, "w", encoding="utf-8") as fh:
+            fh.write("A pasted posting\n=====\nhttps://jobs.example/1\n")
+        ws.run_stubbed("def fake(url): raise KeyboardInterrupt\n"
+                       "odt_text.fetch_posting = fake",
+                       "split", inbox, "--into", ws.path("apps"), "--date", "2026-01-01")
+        with open(inbox, encoding="utf-8") as fh:
+            assert fh.read().strip() == "https://jobs.example/1"
+
     # ---- URL entries. fetch_html is stubbed: no test touches the network.
 
     @pytest.fixture
@@ -1092,6 +1232,68 @@ class TestOnboarding:
         refilled = m.fill_content(tokenized, self.VALUES)[0]
         expected = m.fill_content(helpers.CONTENT, self.VALUES)[0]
         assert m.strip_tags(refilled) == m.strip_tags(expected)
+
+    def test_a_backwards_map_line_is_not_quoted(self, ws):
+        mp = ws.path("map.txt")
+        with open(mp, "w", encoding="utf-8") as fh:
+            fh.write("Quux Industries = [Company1]\n")
+        res = ws.run_cli("tokenize", ws.odt(), "--map", mp)
+        assert res.returncode != 0 and "line 1" in res.stderr
+        assert "Quux" not in res.stdout + res.stderr
+
+    @pytest.mark.parametrize("written", ["O'Brien Labs", "O&apos;Brien Labs"])
+    def test_apostrophe_in_a_value_is_matched_either_way(self, ws, written):
+        """LibreOffice saves an apostrophe as an entity, which hid the value."""
+        values = dict(self.VALUES, **{"[Company2]": "O'Brien Labs"})
+        content = m.fill_content(helpers.CONTENT, self.VALUES)[0].replace(
+            "</office:text>", "<text:p>%s</text:p></office:text>" % written)
+        src = ws.odt(content=content)
+        res = self.tokenize(ws, src, values)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "Brien" not in m.read_content(src)
+
+    def test_split_value_with_an_apostrophe_is_reported(self, ws):
+        content = m.fill_content(helpers.CONTENT, self.VALUES)[0].replace(
+            "</office:text>", "<text:p>O&apos;Brien <text:span>Labs</text:span></text:p>"
+            "</office:text>")
+        res = self.tokenize(ws, ws.odt(content=content),
+                            dict(self.VALUES, **{"[Company2]": "O'Brien Labs"}))
+        assert res.returncode != 0
+        assert "[Company2] is still in the document" in res.stdout
+
+    def test_split_value_at_the_end_of_a_paragraph_is_reported(self, ws):
+        """Joined paragraphs read 'Remington RandNext', which hid the value."""
+        content = m.fill_content(helpers.CONTENT, self.VALUES)[0].replace(
+            "</office:text>", "<text:p>Remington <text:span>Rand</text:span></text:p>"
+            "<text:p>Next</text:p></office:text>")
+        res = self.tokenize(ws, ws.odt(content=content))
+        assert res.returncode != 0, res.stdout
+        assert "[Company1] is still in the document" in res.stdout
+
+    @pytest.mark.parametrize("part", ["header", "footer", "header-first", "footer-left"])
+    def test_details_in_a_page_header_are_refused(self, ws, part):
+        """Header text is outside content.xml, so tokenize once reported OK over it."""
+        src = ws.odt(content=m.fill_content(helpers.CONTENT, self.VALUES)[0],
+                     styles=helpers.styles_with(part, "<text:p>grace@example.com</text:p>"))
+        before = m.read_content(src)
+        res = self.tokenize(ws, src)
+        assert res.returncode != 0
+        assert "header or footer" in res.stderr
+        assert "grace@example.com" not in res.stdout + res.stderr
+        assert m.read_content(src) == before, "a refused resume was still changed"
+
+    @pytest.mark.parametrize("inner, expected", [
+        ("<text:p/>", False),
+        ("<text:p>Page <text:page-number>1</text:page-number> of "
+         "<text:page-count>2</text:page-count></text:p>", False),
+        ("<text:p>[Email]</text:p>", True),
+        ("<text:p>555-0199</text:p>", True),
+        ("<text:p>Grace Hopper <text:page-number>1</text:page-number></text:p>", True),
+        ('<text:p><text:a xlink:href="mailto:g@example.com"/></text:p>', True),
+    ])
+    def test_header_details_ignore_only_page_numbers(self, ws, inner, expected):
+        src = ws.odt(styles=helpers.styles_with("header", inner))
+        assert m.has_header_details(src) is expected
 
     def test_output_never_prints_a_value(self, ws):
         res = self.tokenize(ws, self.real_resume(ws))
