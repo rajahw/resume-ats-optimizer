@@ -35,6 +35,7 @@ import argparse
 import difflib
 import functools
 import html
+import http.client
 import json
 import os
 import pathlib
@@ -141,9 +142,21 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "synonyms.jso
 
 # ---------------------------------------------------------------- zip helpers
 
+TAG_OR_TEXT_RE = re.compile(r"""(<(?:[^<>"']|"[^"]*"|'[^']*')*>)|([^<]+)""")
+
+
 def read_content(path):
+    """content.xml, with quotes and apostrophes in its text as plain characters.
+
+    LibreOffice saves O'Brien as O&apos;Brien. Everything downstream compares
+    document text with typed text, so the entity form matched nothing. Inside a
+    tag the entity stays: there it can be what keeps an attribute closed.
+    """
     with zipfile.ZipFile(path) as z:
-        return z.read("content.xml").decode("utf-8")
+        content = z.read("content.xml").decode("utf-8")
+    if "&apos;" not in content and "&quot;" not in content:
+        return content
+    return TAG_OR_TEXT_RE.sub(lambda m: m.group(1) or plain(m.group(2)), content)
 
 
 def write_odt(src, dst, new_content):
@@ -164,6 +177,30 @@ def write_odt(src, dst, new_content):
                 zi.compress_type = zipfile.ZIP_DEFLATED
             zout.writestr(zi, data[info.filename])
     os.replace(tmp, dst)
+
+
+HEADER_FOOTER_RE = re.compile(
+    r"<style:((?:header|footer)(?:-left|-first)?)(?:\s[^>]*)?(?<!/)>(.*?)</style:\1>", re.S)
+PAGE_FIELD_RE = re.compile(r"<text:(page-number|page-count)\b[^>]*?(?:/>|>.*?</text:\1>)", re.S)
+PAGE_LABEL_RE = re.compile(r"(?:\b(?:page|of)\b|[\s/|.,\u2013\u2014-])*", re.I)
+
+
+def has_header_details(path):
+    """True if a page header or footer holds anything but page numbers.
+
+    Headers live in styles.xml, which extract, tokenize, and fill never read: a
+    real detail there goes unreported and a [Token] there is never filled.
+    Answers yes or no, never the text, so a caller cannot print a real value.
+    """
+    with zipfile.ZipFile(path) as z:
+        styles = z.read("styles.xml").decode("utf-8")
+    for _, inner in HEADER_FOOTER_RE.findall(styles):
+        if "xlink:href=" in re.sub(r"<draw:image\b[^>]*>", "", inner):
+            return True
+        text = strip_tags(PAGE_FIELD_RE.sub(" ", inner))
+        if not PAGE_LABEL_RE.fullmatch(text):
+            return True
+    return False
 
 
 def esc(text):
@@ -205,12 +242,43 @@ FILLER_TAG_RE = re.compile(r'^<text:(?:tab/|s(?: text:c="\d+")?/)>$')
 # A paragraph OPEN tag: attributes must not end in "/", or a self-closing
 # spacer like <text:p text:style-name="P9"/> would be read as an open tag and
 # swallow the following real paragraph as its content.
-PARA_RE = re.compile(r"<text:p([^>]*(?<!/))>(.*?)</text:p>", re.S)
-BLOCK_RE = re.compile(
-    r"<text:p([^>]*(?<!/))>(.*?)</text:p>"
-    r"|<text:list\b([^>]*)>(.*?)</text:list>",
-    re.S,
-)
+# Word's heading styles arrive as <text:h>, which is a paragraph in all but name.
+PARA_RE = re.compile(r"<text:[ph]((?:\s[^>]*)?(?<!/))>(.*?)</text:[ph]>", re.S)
+LIST_TAG_RE = re.compile(r"<(/?)text:list(?:\s[^>]*?)?(/?)>")
+
+
+class Block:
+    """A top-level paragraph or list: its span, and the XML inside it."""
+
+    def __init__(self, start, end, inner, is_list):
+        self.start, self.end, self.inner, self.is_list = start, end, inner, is_list
+
+
+def blocks(content, pos=0):
+    """Every top-level paragraph and list from pos, in order. A list runs to its
+    own closing tag, past any sub-lists inside it."""
+    while True:
+        para, opening = PARA_RE.search(content, pos), LIST_TAG_RE.search(content, pos)
+        if opening and (not para or opening.start() < para.start()):
+            depth, end = 0, None
+            for tag in LIST_TAG_RE.finditer(content, opening.start()):
+                if tag.group(1):
+                    depth -= 1
+                elif not tag.group(2):
+                    depth += 1
+                if depth <= 0:
+                    end = tag
+                    break
+            if end is None:
+                return
+            yield Block(opening.start(), end.end(),
+                        content[opening.end():max(opening.end(), end.start())], True)
+            pos = end.end()
+        elif para:
+            yield Block(para.start(), para.end(), para.group(2), False)
+            pos = para.end()
+        else:
+            return
 
 
 def _tokens(inner):
@@ -224,16 +292,19 @@ def _is_filler(tok):
     return tok.strip() == ""
 
 
+UNITS_PER_INCH = {"in": 1.0, "cm": 2.54, "mm": 25.4, "pt": 72.0, "pc": 6.0}
+
+
 def _page_layout_getter(path):
-    """A reader for the page layout's inch-valued attributes."""
+    """A reader for the page layout's lengths, in inches whatever unit it uses."""
     with zipfile.ZipFile(path) as z:
         styles = z.read("styles.xml").decode("utf-8")
     m = re.search(r"<style:page-layout-properties[^>]*>", styles)
     props = m.group(0) if m else ""
 
     def get(attr):
-        mm = re.search(attr + r'="([\d.]+)in"', props)
-        return float(mm.group(1)) if mm else None
+        mm = re.search(attr + r'="([\d.]+)(in|cm|mm|pt|pc)"', props)
+        return float(mm.group(1)) / UNITS_PER_INCH[mm.group(2)] if mm else None
 
     return get
 
@@ -277,6 +348,8 @@ def normalize_content(content, width_in):
 
     def fix_para(m):
         head, inner = m.group(1), m.group(2)
+        if m.group(0).startswith("<text:h"):
+            return m.group(0)  # restyling a heading would strip its heading style
         if "<text:tab/>" not in inner and "<text:s" not in inner:
             return m.group(0)
         if 'text:style-name="%s"' % RIGHT_TAB_STYLE in head:
@@ -309,10 +382,20 @@ def normalize_content(content, width_in):
         if split is None:
             return m.group(0)
 
+        def tighten(seq):
+            """Drop filler, leaving one space where it separated two words."""
+            out = []
+            for k, t in enumerate(seq):
+                if not _is_filler(t):
+                    out.append(t)
+                    continue
+                before, after = strip_tags("".join(out)), strip_tags("".join(seq[k + 1:]))
+                if before.strip() and after.strip() and not before[-1:].isspace():
+                    out.append(" ")
+            return out
+
         a, b = split
-        # Drop every remaining filler element on the left, and trailing filler on the right.
-        left = [t for t in toks[:a] if not _is_filler(t)]
-        right = [t for t in toks[b:] if not _is_filler(t)]
+        left, right = tighten(toks[:a]), tighten(toks[b:])
         inner_new = "".join(left) + "<text:tab/>" + "".join(right)
         # Remove spans emptied by filler removal.
         inner_new = re.sub(r"<text:span[^>]*></text:span>", "", inner_new)
@@ -410,17 +493,17 @@ def section_kind(heading):
 
 
 def _heading_blocks(content):
-    """(match, heading or None, plain text) for every top-level block of the body."""
+    """(block, heading or None, plain text) for every top-level block of the body."""
     body_start = content.find("<office:body>")
     seen = False
-    for m in BLOCK_RE.finditer(content, body_start):
-        if m.group(1) is None:
-            yield m, None, None
+    for block in blocks(content, max(body_start, 0)):
+        if block.is_list:
+            yield block, None, None
             continue
-        txt = strip_tags(m.group(2) or "").strip()
+        txt = strip_tags(block.inner).strip()
         heading = heading_of(txt, seen)
         seen = seen or bool(heading)
-        yield m, heading, txt
+        yield block, heading, txt
 
 
 def section_headings(content):
@@ -438,7 +521,7 @@ def extract_units(content):
     used = set()
     b_i = p_i = 0
 
-    for m, heading, txt in _heading_blocks(content):
+    for block, heading, txt in _heading_blocks(content):
         if heading:
             section, kind = heading, section_kind(heading)
             prefix = LEGACY_PREFIX.get(heading.upper()) or slug(heading)
@@ -454,7 +537,7 @@ def extract_units(content):
         if txt is not None:
             if not txt:
                 continue  # spacer
-            inner = m.group(2) or ""
+            inner = block.inner
             if kind == "skills":
                 # Several `Label: values` lines in one paragraph, split by manual
                 # line breaks: each line is its own unit, so editing one category
@@ -505,10 +588,9 @@ def extract_units(content):
             # Anything else under an entries heading - a job title line, say -
             # is deliberately not surfaced, so it cannot be tailored.
             continue
-        for lm in re.finditer(
-            r"<text:list-item>\s*<text:p([^>]*)>(.*?)</text:p>\s*</text:list-item>",
-            m.group(4) or "", re.S,
-        ):
+        # Every paragraph is its own unit, sub-bullets included: a unit spanning
+        # two of them would lose the second when the first is reworded.
+        for lm in PARA_RE.finditer(block.inner):
             if not strip_tags(lm.group(2)).strip():
                 continue  # an empty list item is spacing, not a bullet
             b_i += 1
@@ -845,6 +927,15 @@ def has_term(term, text, stem=False):
     return re.search(pat, text) is not None
 
 
+def has_word_form(word, text):
+    """Is `word`, singular or plural, in `text`? Only a word long enough to be
+    distinctive matches as a stem: cut to "aw", "aws" was found in "award"."""
+    base = word[:-1] if word.endswith("s") and not word.endswith("ss") else word
+    if len(base) < 4:
+        return has_term(word, text) or has_term(base, text)
+    return has_term(base, text, stem=True)
+
+
 def classify(terms, text):
     low = text.lower()
     exact, near, missing = [], [], []
@@ -866,7 +957,7 @@ def classify(terms, text):
         # has the substance and only the JD's exact phrasing is absent, which is
         # a rewording opportunity rather than a gap.
         words = [x for x in term.split() if len(x) > 2]
-        if len(words) > 1 and all(has_term(x.rstrip("s"), low, stem=True) for x in words):
+        if len(words) > 1 and all(has_word_form(x, low) for x in words):
             near.append((term, w, "has all of: " + ", ".join(words)))
             continue
         missing.append((term, w))
@@ -1026,7 +1117,8 @@ def cmd_apply(args):
             r"</text:p>\s*</text:list-item>", re.S)
         hits = pat.findall(content)
         if len(hits) != 1:
-            sys.exit("apply: delete target %s matches %d list items, need exactly 1"
+            sys.exit("apply: delete target %s matches %d list items, need exactly 1 "
+                     "(a bullet with sub-bullets cannot be deleted)"
                      % (uid, len(hits)))
         m = pat.search(content)
         content = content[: m.start()] + content[m.end():]
@@ -1093,7 +1185,8 @@ def cmd_apply(args):
             r"<text:list-item>\s*<text:p([^>]*(?<!/))>" + re.escape(u["_raw"]) +
             r"</text:p>\s*</text:list-item>", re.S)
         if len(pat.findall(content)) != 1:
-            sys.exit("apply: insert anchor %s matches %d list items, need exactly 1"
+            sys.exit("apply: insert anchor %s matches %d list items, need exactly 1 "
+                     "(to add after sub-bullets, anchor on the last of them)"
                      % (uid, len(pat.findall(content))))
         m = pat.search(content)
         clones = "".join(
@@ -1143,17 +1236,17 @@ def _reorder_entries(content, heading, order):
     for m, h, txt in _heading_blocks(content):
         if h:
             if start is not None:
-                end = m.start()
+                end = m.start
                 break
             if h.lower() == heading.lower():
-                start = m.end()
+                start = m.end
             continue
         if start is None:
             continue
         if txt and "\t" in txt:
-            heads.append((txt.split("|")[0].split("\t")[0].strip(), m.start()))
+            heads.append((txt.split("|")[0].split("\t")[0].strip(), m.start))
         if txt or txt is None:
-            last_end = m.end()
+            last_end = m.end
     if start is None:
         sys.exit("apply: section %s not found" % heading)
     if not heads:
@@ -1173,8 +1266,12 @@ def _reorder_entries(content, heading, order):
         sys.exit("apply: reorder must list every %s entry exactly once" % heading)
 
     lo, hi = blocks[0][1], blocks[-1][2]
-    by_name = {n: content[s:e] for n, s, e in blocks}
-    return content[:lo] + "".join(by_name[o] for o in order) + content[hi:]
+    # Two entries can share a name (two stints at one employer). They keep their
+    # own order; keyed by name alone, one replaced the other.
+    by_name = {}
+    for n, s, e in blocks:
+        by_name.setdefault(n, []).append(content[s:e])
+    return content[:lo] + "".join(by_name[o].pop(0) for o in order) + content[hi:]
 
 
 # ---------------------------------------------------------------- check
@@ -1674,8 +1771,9 @@ def read_pii_map(path, apostrophe=None):
             key, value = line.split("=", 1)
             key, value = key.strip(), value.strip()
             if not TOKEN_RE.fullmatch(key):
-                sys.exit("fill: %s line %d: key %r is not a [Token]"
-                         % (path, lineno, key))
+                # Never quote it: on a line typed backwards, the key is the value.
+                sys.exit("fill: %s line %d does not start with a [Token]; each line "
+                         "is `[Token] = Value`" % (path, lineno))
             if not value:
                 continue  # left blank: not on this resume
             if apostrophe:
@@ -2320,7 +2418,7 @@ def fetch_html(url):
             body = resp.read()
     except urllib.error.HTTPError as e:
         raise FetchError("HTTP %d" % e.code)
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         raise FetchError("unreachable (%s)" % getattr(e, "reason", e))
     if LOGIN_PATH_RE.search(urllib.parse.urlsplit(final).path):
         raise FetchError("login wall")
@@ -2448,17 +2546,25 @@ def cmd_split(args):
     failed = []
     written = n = 0
     fetched = False
-    for chunk in postings:
+
+    # A chunk leaves the inbox as soon as it is on disk: one left behind by an
+    # interrupted run would be split a second time on the next.
+    def save_inbox(remaining):
+        with open(args.inbox + ".tmp", "w", encoding="utf-8") as fh:
+            fh.write("=====\n".join(remaining))
+        os.replace(args.inbox + ".tmp", args.inbox)
+
+    for i, chunk in enumerate(postings, 1):
         source = None
         text = chunk
         if not args.no_fetch and URL_CHUNK_RE.match(chunk):
-            source = normalize_url(chunk.strip())
             if fetched:
                 time.sleep(FETCH_PAUSE_S)
             fetched = True
             try:
+                source = normalize_url(chunk.strip())
                 text = fetch_posting(source)
-            except FetchError as e:
+            except (FetchError, ValueError) as e:
                 failed.append(chunk)
                 print("FETCH FAILED: %s - %s" % (chunk.strip(), e))
                 continue
@@ -2477,14 +2583,13 @@ def cmd_split(args):
         if source:
             state["source"] = source
         write_state(folder, state)
+        save_inbox(failed + postings[i:])
         written += 1
         print(folder + ("  (trimmed %d words of boilerplate)" % cut if cut else ""))
 
-    # A chunk leaves the inbox only once it is on disk: a leftover inbox would be
-    # split a second time on the next run. What could not be fetched stays, so
-    # its text can be pasted in place of the URL.
-    with open(args.inbox, "w", encoding="utf-8") as fh:
-        fh.write("=====\n".join(failed))
+    # What could not be fetched stays, so its text can be pasted in place of
+    # the URL.
+    save_inbox(failed)
     if not failed:
         print("\n%d posting(s) split; %s emptied" % (written, args.inbox))
         return
@@ -2656,7 +2761,9 @@ def tokenize_content(content, mapping):
     head, body = content[:body_start], content[body_start:]
     counts = dict.fromkeys(mapping, 0)
     for token, value in sorted(mapping.items(), key=lambda kv: -len(kv[1])):
-        text_rx, attr_rx = _value_re(esc(value)), _value_re(esc_attr(value))
+        attr_rx = _value_re(esc_attr(value))
+        # LibreOffice writes O'Brien as O&apos;Brien; other editors leave it bare.
+        text_rx = re.compile("%s|%s" % (_value_re(esc(value)).pattern, attr_rx.pattern))
         parts = []
         for piece in XML_TOKEN_RE.findall(body):
             if not piece.startswith("<"):
@@ -2678,7 +2785,9 @@ def leftovers(content, mapping):
     """Tokens whose value is still readable in the document, and kinds of contact
     detail (email, phone) present that no token covers. Never a value."""
     body = content[content.find("<office:body>"):]
-    text = strip_tags(body) + "\n" + " ".join(unesc(h) for h in HREF_RE.findall(body))
+    # strip_tags alone joins the end of one paragraph to the start of the next,
+    # which hides a value at the join from the word-boundary match below.
+    text = plain(strip_tags(re.sub(r"(</text:(?:p|h)>)", r"\1\n", body))) + "\n" + " ".join(plain(unesc(h)) for h in HREF_RE.findall(body))
     bare = TOKEN_RE.sub(" ", text)
     still = sorted(t for t, v in mapping.items()
                    if re.search(r"(?<!\w)" + re.escape(v) + r"(?!\w)", bare, re.I))
@@ -2688,6 +2797,10 @@ def leftovers(content, mapping):
 
 
 def cmd_tokenize(args):
+    if has_header_details(args.resume):
+        sys.exit("FAIL: the page header or footer has text in it, which this tool "
+                 "cannot check or fill. Move that text into the body of the resume, "
+                 "empty the header and footer, save, and run tokenize again")
     content = read_content(args.resume)
     apostrophe = canon_conventions(content)["forms"].get("apostrophe", (None,))[0]
     mapping = read_pii_map(args.map, apostrophe=apostrophe)

@@ -304,6 +304,15 @@ def decide(payload):
         # assignments stay in the text, so nothing the original names is lost.
         return decide_bash_line(expand_assignments(command))
 
+    # Other tools run shell lines too (Monitor, PowerShell), under the same field.
+    command = tool_input.get("command")
+    if isinstance(command, list):
+        command = " ".join(map(str, command))
+    if isinstance(command, str):
+        reason = decide_bash_line(expand_assignments(command))
+        if reason:
+            return reason
+
     for field in PATH_FIELDS:
         value = tool_input.get(field)
         if hits_pii(value):

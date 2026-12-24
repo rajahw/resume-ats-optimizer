@@ -37,6 +37,13 @@ class TestDeniesTheMap:
     def test_plain_reads(self, cmd):
         assert bash(cmd) is not None
 
+    @pytest.mark.parametrize("name", ["Monitor", "PowerShell"])
+    def test_shell_lines_from_other_tools(self, name):
+        """Only Bash's command was checked, so Monitor could read the map."""
+        assert tool(name, command="cat " + MAP) is not None
+        assert tool(name, command="cat " + FILLED) is not None
+        assert tool(name, command="tail -f server.log") is None
+
     @pytest.mark.parametrize("cmd", ["cat < " + MAP, "cat <" + MAP, "cat<" + MAP])
     def test_redirection_with_and_without_a_space(self, cmd):
         """`<` was missing from the separator class, so the no-space form passed."""

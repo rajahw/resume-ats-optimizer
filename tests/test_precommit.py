@@ -4,6 +4,8 @@ Each test builds a throwaway git repo with an all-fake identity map. Nothing
 here touches the user's real repo, real map, or real resume.
 """
 
+import zipfile
+
 import helpers
 
 pc = helpers.load_precommit()
@@ -35,6 +37,33 @@ class TestBlocksRealPii:
         res = repo.run_hook()
         assert res.returncode == 1, "a resume with a real name in it was allowed through"
         assert "[Name]" in res.stderr
+
+    def test_the_staged_copy_is_checked_not_the_one_on_disk(self, repo):
+        repo.write_map()
+        name = repo.stage_resume(helpers.CONTENT.replace("[Name]", "Ada Lovelace"))
+        helpers.make_odt(repo.path(name), helpers.CONTENT)
+        res = repo.run_hook()
+        assert res.returncode == 1, "the filled copy is still what gets committed"
+
+    def test_a_renamed_resume_is_checked(self, repo):
+        """Git calls a similar file under a new name a rename, not an addition."""
+        def stage(content, name):
+            helpers.make_odt(repo.path(name), content)
+            with zipfile.ZipFile(repo.path(name), "a") as z:
+                z.writestr("Pictures/photo.png", bytes(range(256)) * 80)
+            repo.git("add", "-f", name)
+        stage(helpers.CONTENT, "resume.odt")
+        repo.git("commit", "-q", "-m", "add", "--no-verify")
+        repo.git("mv", "resume.odt", "moved.odt")
+        repo.write_map()
+        stage(helpers.CONTENT.replace("[Name]", "Ada Lovelace"), "moved.odt")
+        assert repo.git("diff", "--cached", "--name-status").stdout.startswith("R")
+        assert repo.run_hook().returncode == 1
+
+    def test_a_value_with_an_apostrophe_is_found(self, repo):
+        repo.write_map({"[Company1]": "O'Brien Labs"})
+        repo.stage_resume(helpers.CONTENT.replace("[Company1]", "O&apos;Brien Labs"))
+        assert repo.run_hook().returncode == 1
 
     def test_the_offending_value_is_never_printed(self, repo):
         content = helpers.CONTENT.replace("[Name]", "Ada Lovelace")

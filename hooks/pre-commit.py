@@ -8,6 +8,8 @@ commit instead. Install with: bash hooks/install.sh
 Bypass deliberately with: git commit --no-verify
 """
 
+import html
+import io
 import os
 import re
 import subprocess
@@ -27,7 +29,8 @@ MIN_VALUE_LEN = 5
 
 def staged_files():
     out = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"],
+        ["git", "diff", "--cached", "--name-only", "--no-renames",
+         "--diff-filter=ACM", "-z"],
         capture_output=True, text=True).stdout
     return [f for f in out.split("\0") if f.strip()]
 
@@ -62,21 +65,29 @@ def map_values(root):
     return values
 
 
-def text_of(path):
-    if path.endswith(".odt"):
+def staged_bytes(path):
+    """The file as it will be committed, which the copy on disk may not match."""
+    return subprocess.run(["git", "cat-file", "blob", ":" + path],
+                          capture_output=True).stdout
+
+
+def text_of(path, data):
+    if path.lower().endswith(".odt"):
         try:
-            with zipfile.ZipFile(path) as z:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
                 xml = z.read("content.xml").decode("utf-8", "ignore")
             # Both joins: ODT splits a heading across spans, so dropping tags
             # with a space gives "EDUCAT ION" and without gives "EDUCATION".
             # Searching the pair means neither form hides a real resume.
-            return re.sub(r"<[^>]+>", " ", xml) + "\n" + re.sub(r"<[^>]+>", "", xml)
+            # Unescaped, since LibreOffice saves O'Brien as O&apos;Brien.
+            return html.unescape(re.sub(r"<[^>]+>", " ", xml) + "\n"
+                                 + re.sub(r"<[^>]+>", "", xml))
         except Exception:
             return ""
-    if path.endswith(".pdf"):
+    if path.lower().endswith(".pdf"):
         try:
-            return subprocess.run(["pdftotext", path, "-"],
-                                  capture_output=True, text=True).stdout
+            return subprocess.run(["pdftotext", "-", "-"], input=data,
+                                  capture_output=True).stdout.decode("utf-8", "ignore")
         except Exception:
             return ""
     return ""
@@ -103,9 +114,9 @@ def main():
     values = map_values(repo_root())
     offenders = {}
     for path in staged:
-        if not path.endswith((".odt", ".pdf")):
+        if not path.lower().endswith((".odt", ".pdf")):
             continue
-        text = text_of(path)
+        text = text_of(path, staged_bytes(path))
         upper = text.upper()
         if not any(m in upper for m in RESUME_MARKERS):
             continue  # not a resume
