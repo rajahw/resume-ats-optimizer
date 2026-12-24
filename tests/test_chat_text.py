@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -244,3 +245,20 @@ class TestRecord:
     def test_failed_recheck_clears_an_earlier_pass(self, check):
         check()
         stopped(check, check(resume_plus("Remington Rand")), "[Company1]")
+
+
+class TestInstructions:
+    def test_the_upload_message_follows_the_checks_own_rules(self):
+        """A user who copies the examples exactly must not be stopped for it."""
+        with open(os.path.join(helpers.REPO, "chat", "SKILL.md"), encoding="utf-8") as fh:
+            message = re.search(r"<!-- upload message -->(.*?)<!-- end upload message -->",
+                                fh.read(), re.S).group(1)
+        examples = [e for e in re.findall(r"`([^`]+)`", message) if "[" in e]
+        lines = [e for e in examples if "=" in e]
+        assert lines, "the message shows no example line for the details form"
+        entries, conflicts, unreadable = chat.read_form(document(*lines))
+        assert entries and not conflicts and not unreadable
+        for token in set(examples) - set(lines):
+            assert m.TOKEN_RE.fullmatch(token)
+        for name in re.findall(r"`([^`]+\.\w+)`", message):
+            assert name.endswith((".docx", ".odt"))
